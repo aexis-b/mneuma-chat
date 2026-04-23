@@ -29,9 +29,9 @@ It is not yet intended to be a full general-purpose multi-provider chat platform
 
 - Node 20.9+
 - npm 10+
-- either:
-  - a working local `mneuma` CLI, or
-  - a local `mneuma-oss` / `mneuma` checkout for repo-local fallback
+- Mneuma memory runtime, provided separately as either:
+  - an installed `mneuma` CLI, or
+  - a local `mneuma` checkout referenced with `MNEUMA_REPO_ROOT`
 - a Mneuma workspace root
 - either:
   - hosted OpenAI credentials, or
@@ -56,9 +56,13 @@ MNEUMA_ROOT=/absolute/path/to/mneuma-workspace
 # MNEUMA_CLI=mneuma
 
 # Optional repo-local fallback when the CLI is not installed
-# MNEUMA_REPO_ROOT=/absolute/path/to/mneuma-oss
+# MNEUMA_REPO_ROOT=/absolute/path/to/mneuma
 NEXT_PUBLIC_RUN_ID=local
 ```
+
+`mneuma-chat` does not bundle the Mneuma memory/personality runtime. It is a
+reference chat client that shells out to the `mneuma` CLI or a local Mneuma
+source checkout, while keeping each user's memory workspace outside this repo.
 
 ## Development
 
