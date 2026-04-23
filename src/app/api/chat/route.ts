@@ -10,8 +10,31 @@ import { containsMetaLeakage, extractMetaDisclosureAllowed } from "@/lib/chatPol
 import { makeOpenAIClient, resolveLlmRuntime } from "@/lib/llmRuntime";
 
 export const runtime = "nodejs";
+const MAX_TOOL_ROUNDS = 6;
 
 type ChatMessage = ChatCompletionMessageParam;
+type ToolContext = {
+  presenceId: string;
+  sessionId?: string;
+  threadId?: string;
+  lastUser: string;
+};
+
+type DurableMemoryHint = {
+  kindHint: "preference" | "habit" | "constraint" | "identity";
+  retentionLevel: number;
+};
+
+function shouldRecordFirstContactExperience(
+  lastUser: string,
+  durableMemoryHint: DurableMemoryHint | null,
+  executedToolNames: string[]
+) {
+  if (!lastUser.trim()) return false;
+  if (durableMemoryHint) return false;
+  if (executedToolNames.includes("memory_retain")) return false;
+  return true;
+}
 
 function isIdentityQuery(message: string) {
   const text = message.toLowerCase();
@@ -117,6 +140,66 @@ function isDirectTaskRequest(text: string) {
   return starts.some((s) => lowered.startsWith(s));
 }
 
+function inferDurableMemoryHint(message: string): DurableMemoryHint | null {
+  const text = message.trim();
+  if (!text) return null;
+
+  const lowered = text.toLowerCase();
+  const explicitRemember =
+    /^please remember\b/.test(lowered) ||
+    /\bremember that\b/.test(lowered) ||
+    /\bkeep in mind\b/.test(lowered) ||
+    /\bdon't forget\b/.test(lowered) ||
+    /\bdo not forget\b/.test(lowered);
+
+  const identitySignals = [
+    /\bi am\b/,
+    /\bi'm\b/,
+    /\bi work as\b/,
+    /\bmy name is\b/,
+  ];
+  const constraintSignals = [
+    /\bi need\b/,
+    /\bi can't\b/,
+    /\bi cannot\b/,
+    /\bi avoid\b/,
+    /\bi'm allergic\b/,
+    /\bi am allergic\b/,
+  ];
+  const habitSignals = [
+    /\bi always\b/,
+    /\bi usually\b/,
+    /\bi never\b/,
+    /\bi tend to\b/,
+    /\bi collect\b/,
+  ];
+  const preferenceSignals = [
+    /\bi prefer\b/,
+    /\bi like\b/,
+    /\bi love\b/,
+    /\bi hate\b/,
+    /\bi dislike\b/,
+    /\bmy favorite\b/,
+    /\bmy favourite\b/,
+  ];
+
+  if (!explicitRemember && lowered.includes("?")) return null;
+
+  if (constraintSignals.some((pattern) => pattern.test(lowered))) {
+    return { kindHint: "constraint", retentionLevel: 3 };
+  }
+  if (habitSignals.some((pattern) => pattern.test(lowered))) {
+    return { kindHint: "habit", retentionLevel: 3 };
+  }
+  if (preferenceSignals.some((pattern) => pattern.test(lowered))) {
+    return { kindHint: "preference", retentionLevel: 3 };
+  }
+  if (explicitRemember || identitySignals.some((pattern) => pattern.test(lowered))) {
+    return { kindHint: "identity", retentionLevel: 3 };
+  }
+  return null;
+}
+
 function systemPrompt(
   attune: unknown,
   recall: unknown,
@@ -168,7 +251,9 @@ Conversation goals:
 
 Tooling behavior:
 - Use attune/recall artifacts as hidden context, not visible structure.
-- Memory writes should be minimal and durable.
+- When the user shares a durable preference, habit, identity detail, recurring constraint, or aversion likely to matter later, call memory_retain once before replying.
+- Use memory_recall when the user asks what you already know, what stands out, or whether continuity exists.
+- Memory writes should be minimal, durable, and non-redundant.
 
 Flags:
 IS_FIRST_TURN=${isFirstTurn}
@@ -185,8 +270,36 @@ PERSONA_JSON=${JSON.stringify(persona)}
 `;
 }
 
-async function runToolLoop(openai: OpenAI, model: string, messages: ChatMessage[]) {
+function hydrateToolArgs(toolName: string, args: Record<string, unknown>, context: ToolContext) {
+  const nextArgs: Record<string, unknown> = {
+    ...args,
+    presence_id:
+      typeof args.presence_id === "string" && args.presence_id.trim()
+        ? args.presence_id
+        : context.presenceId,
+  };
+
+  if (!nextArgs.session_id && context.sessionId) nextArgs.session_id = context.sessionId;
+  if (!nextArgs.thread_id && context.threadId) nextArgs.thread_id = context.threadId;
+
+  if (toolName === "memory_recall") {
+    if (typeof nextArgs.query !== "string" || !nextArgs.query.trim()) nextArgs.query = context.lastUser;
+  }
+
+  if (toolName === "memory_retain") {
+    if (typeof nextArgs.raw !== "string" || !nextArgs.raw.trim()) nextArgs.raw = context.lastUser;
+    if (typeof nextArgs.kind_hint !== "string" || !nextArgs.kind_hint.trim()) nextArgs.kind_hint = "preference";
+    if (typeof nextArgs.retention_level !== "number") nextArgs.retention_level = 3;
+    if (typeof nextArgs.explicit_remember !== "boolean") nextArgs.explicit_remember = true;
+  }
+
+  return nextArgs;
+}
+
+async function runToolLoop(openai: OpenAI, model: string, messages: ChatMessage[], context: ToolContext) {
   let toolCallsExecuted = 0;
+  let rounds = 0;
+  const executedToolNames = new Set<string>();
 
   let res: ChatCompletion = await openai.chat.completions.create({
     model,
@@ -196,6 +309,11 @@ async function runToolLoop(openai: OpenAI, model: string, messages: ChatMessage[
   });
 
   while (res.choices[0]?.message?.tool_calls?.length) {
+    rounds += 1;
+    if (rounds > MAX_TOOL_ROUNDS) {
+      throw new Error(`Mneuma tool loop exceeded ${MAX_TOOL_ROUNDS} rounds`);
+    }
+
     const toolCalls = (res.choices[0].message.tool_calls ?? []) as ChatCompletionMessageToolCall[];
     const functionCalls = toolCalls.filter((call): call is Extract<ChatCompletionMessageToolCall, { type: "function" }> => call.type === "function");
 
@@ -225,12 +343,13 @@ async function runToolLoop(openai: OpenAI, model: string, messages: ChatMessage[
 
       let result: unknown;
       try {
-        result = runMemoryTool(name, args);
+        result = runMemoryTool(name, hydrateToolArgs(name, args, context));
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
         result = { error: { tool: name, message } };
       }
       toolCallsExecuted += 1;
+      executedToolNames.add(name);
       messages.push({
         role: "tool",
         tool_call_id: call.id,
@@ -246,7 +365,7 @@ async function runToolLoop(openai: OpenAI, model: string, messages: ChatMessage[
     });
   }
 
-  return { res, toolCallsExecuted };
+  return { res, toolCallsExecuted, executedToolNames: [...executedToolNames] };
 }
 
 async function rewriteMetaLeak(
@@ -352,6 +471,7 @@ export async function POST(req: Request) {
     const messagesIn = (body?.messages ?? []) as Array<{ role: string; content: string }>;
     const sessionId = String(body?.sessionId || "").trim();
     const presenceId = String(body?.presenceId || "").trim() || "primary";
+    const threadId = String(body?.threadId || "").trim();
 
     const runtimeConfig = resolveLlmRuntime();
 
@@ -361,12 +481,14 @@ export async function POST(req: Request) {
     const isRamp = userTurnCount <= 4;
     const identityQuery = isIdentityQuery(lastUser);
     const impressionQuery = isImpressionQuery(lastUser);
+    const durableMemoryHint = inferDurableMemoryHint(lastUser);
 
     const attune = runMemoryTool("memory_attune", {
       message: lastUser,
       presence_id: presenceId,
       session_meta: {
         session_id: sessionId || undefined,
+        thread_id: threadId || undefined,
         turn_count: userTurnCount,
         session_length_minutes: 3,
         memory_token_budget: 1200,
@@ -418,7 +540,12 @@ export async function POST(req: Request) {
       ...convo,
     ];
 
-    const { res, toolCallsExecuted } = await runToolLoop(openai, model, messages);
+    const { res, toolCallsExecuted, executedToolNames } = await runToolLoop(openai, model, messages, {
+      presenceId,
+      sessionId: sessionId || undefined,
+      threadId: threadId || undefined,
+      lastUser,
+    });
     const out = res?.choices?.[0]?.message;
     let finalMessage = out?.content ?? "";
     if (!metaDisclosureAllowed && containsMetaLeakage(finalMessage)) {
@@ -440,7 +567,19 @@ export async function POST(req: Request) {
       finalMessage = await rewriteImpressionStyle(openai, model, lastUser, finalMessage);
     }
 
-    if (isFirstTurn && toolCallsExecuted === 0) {
+    if (durableMemoryHint && !executedToolNames.includes("memory_retain")) {
+      runMemoryTool("memory_retain", {
+        presence_id: presenceId,
+        session_id: sessionId || undefined,
+        thread_id: threadId || undefined,
+        raw: lastUser,
+        kind_hint: durableMemoryHint.kindHint,
+        retention_level: durableMemoryHint.retentionLevel,
+        explicit_remember: true,
+      });
+    }
+
+    if (isFirstTurn && shouldRecordFirstContactExperience(lastUser, durableMemoryHint, executedToolNames)) {
       runMemoryTool("memory_experience", {
         presence_id: presenceId,
         kind_hint: "experience",
@@ -454,9 +593,11 @@ export async function POST(req: Request) {
 
     return NextResponse.json({
       message: finalMessage,
-      raw: out,
       provider: runtimeConfig.providerLabel,
       model,
+      ...(process.env.NODE_ENV === "production"
+        ? {}
+        : { debug: { toolCallsExecuted, executedToolNames } }),
     });
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);

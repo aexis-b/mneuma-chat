@@ -16,6 +16,7 @@ describe("state route redaction", () => {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         sessionId: "sess_test",
+        threadId: "thr_test",
         warmup: { status: "running", retries: 2, lastError: "retrying" },
       }),
     });
@@ -27,6 +28,7 @@ describe("state route redaction", () => {
       environment: "production",
       internalRedacted: true,
       sessionId: "sess_test",
+      threadId: "thr_test",
     });
     expect(data).toHaveProperty("warmup");
     expect(data).not.toHaveProperty("inner");
@@ -35,4 +37,3 @@ describe("state route redaction", () => {
     expect(data).not.toHaveProperty("recall");
   });
 });
-

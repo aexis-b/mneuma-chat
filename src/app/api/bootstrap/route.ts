@@ -4,8 +4,91 @@ import { makeOpenAIClient, resolveLlmRuntime } from "@/lib/llmRuntime";
 
 export const runtime = "nodejs";
 
+const FALLBACK_NAMES = [
+  "Avery",
+  "Mira",
+  "Elena",
+  "Iris",
+  "Sana",
+  "Noemi",
+  "Thea",
+  "Leona",
+  "Maren",
+  "Clio",
+  "Nadia",
+  "Selene",
+] as const;
+
+function normalizeName(value: unknown) {
+  return String(value || "").trim();
+}
+
+function getRecentNames() {
+  try {
+    const listed = runMemoryTool("memory_presence_list") as { presences?: Array<Record<string, unknown>> };
+    return new Set(
+      (listed?.presences || [])
+        .map((presence) => normalizeName(presence.name).toLowerCase())
+        .filter(Boolean)
+        .slice(0, 12)
+    );
+  } catch {
+    return new Set<string>();
+  }
+}
+
+function chooseFallbackName(recentNames: Set<string>) {
+  const candidates = FALLBACK_NAMES.filter((candidate) => !recentNames.has(candidate.toLowerCase()));
+  const pool = candidates.length ? candidates : FALLBACK_NAMES;
+  return pool[Math.floor(Math.random() * pool.length)] || "Aevy";
+}
+
 export async function POST() {
+  const recentNames = getRecentNames();
+  let name: string = chooseFallbackName(recentNames);
+  let runtimeConfig;
+  let openai = null;
+
+  try {
+    runtimeConfig = resolveLlmRuntime();
+    openai = makeOpenAIClient(runtimeConfig);
+
+    const nameSys = `You are choosing a name for a new persistent presence.
+
+Spirit: Mneuma — continuity, restraint, taste, kind candor, human-like naturalism.
+
+Constraints:
+- Choose one human-like given name (one word).
+- Not a brand, not a sci-fi codename, not a meme.
+- It should feel like someone you could meet.
+- Avoid reusing recently used names when possible.
+- Reply with the name only. No punctuation, no quotes.`;
+
+    const nameRes = await openai.chat.completions.create({
+      model: runtimeConfig.model,
+      temperature: 1.1,
+      messages: [
+        { role: "system", content: nameSys },
+        {
+          role: "user",
+          content: recentNames.size
+            ? `Pick your name. Avoid these recent names: ${Array.from(recentNames).join(", ")}.`
+            : "Pick your name.",
+        },
+      ],
+    });
+
+    const maybeName = normalizeName((nameRes.choices[0]?.message?.content || "").trim().split(/\s+/)[0]);
+    if (maybeName && !recentNames.has(maybeName.toLowerCase())) {
+      name = maybeName;
+    }
+  } catch {
+    runtimeConfig = undefined;
+    openai = null;
+  }
+
   const created = runMemoryTool("memory_presence_create", {
+    name,
     genesis_mode: "self_instantiated",
     host_identity_mode: "none",
     genesis_summary: "Created by mneuma-chat bootstrap.",
@@ -13,7 +96,13 @@ export async function POST() {
 
   const presence = created?.presence ?? {};
   const presenceId = String(presence.presence_id || "").trim();
-  let name = String(presence.name || "Aevy").trim() || "Aevy";
+  name = String(presence.name || name || "Aevy").trim() || "Aevy";
+  const createdThread = runMemoryTool("memory_thread_create", {
+    presence_id: presenceId,
+    title: "Main thread",
+  }) as { thread?: Record<string, unknown> };
+  const thread = createdThread?.thread ?? {};
+  const threadId = String(thread.thread_id || "").trim();
 
   const attune = runMemoryTool("memory_attune", {
     message: "",
@@ -26,36 +115,10 @@ export async function POST() {
     time_context: { person_timezone: "America/Chicago" },
   });
 
-  let runtimeConfig;
-  try {
-    runtimeConfig = resolveLlmRuntime();
-  } catch {
-    return NextResponse.json({ presenceId, name, greeting: `Hey — I'm ${name}.`, attune });
+  if (!runtimeConfig || !openai) {
+    return NextResponse.json({ presenceId, threadId, name, greeting: `Hey — I'm ${name}.`, attune });
   }
-
-  const openai = makeOpenAIClient(runtimeConfig);
   const model = runtimeConfig.model;
-
-  const nameSys = `You are choosing a name for a new persistent presence.
-
-Spirit: Mneuma — continuity, restraint, taste, kind candor, human-like naturalism.
-
-Constraints:
-- Choose one human-like given name (one word).
-- Not a brand, not a sci-fi codename, not a meme.
-- It should feel like someone you could meet.
-- Reply with the name only. No punctuation, no quotes.`;
-
-  const nameRes = await openai.chat.completions.create({
-    model,
-    messages: [
-      { role: "system", content: nameSys },
-      { role: "user", content: "Pick your name." },
-    ],
-  });
-
-  const maybeName = (nameRes.choices[0]?.message?.content || "").trim().split(/\s+/)[0];
-  if (maybeName) name = maybeName;
 
   runMemoryTool("memory_retain", {
     presence_id: presenceId,
@@ -132,5 +195,13 @@ Rules:
 
   const greeting = helloRes.choices[0]?.message?.content?.trim() || `Hey — I'm ${name}.`;
 
-  return NextResponse.json({ presenceId, name, greeting, attune, provider: runtimeConfig.providerLabel, model });
+  return NextResponse.json({
+    presenceId,
+    threadId,
+    name,
+    greeting,
+    attune,
+    provider: runtimeConfig.providerLabel,
+    model,
+  });
 }

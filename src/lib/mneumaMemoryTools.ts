@@ -1,12 +1,10 @@
 import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import { fileURLToPath } from "node:url";
+import path from "node:path";
 
-const ROOT = process.env.MNEUMA_ROOT || process.cwd();
-// TODO(oss-cli-portability): Replace the hard dependency on a locally installed `mneuma`
-// binary with portable resolution logic (repo-local Python module fallback, explicit health
-// check, and clearer setup errors). This app should work for fresh OSS users without assuming
-// a preinstalled global CLI in the same shell environment as Next.js.
-const CLI = process.env.MNEUMA_CLI || "mneuma";
-
+const FILE_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)));
+const APP_ROOT = path.resolve(FILE_DIR, "..", "..");
 const INTERACTION_OPS = new Set([
   "attune",
   "ruminate",
@@ -26,6 +24,25 @@ export type ChatCompletionTool = {
     parameters: Record<string, unknown>;
   };
 };
+
+type Runner = {
+  command: string;
+  argsPrefix: string[];
+  env?: NodeJS.ProcessEnv;
+  label: string;
+};
+
+function getRoot() {
+  return process.env.MNEUMA_ROOT || process.cwd();
+}
+
+function getExplicitCli() {
+  return (process.env.MNEUMA_CLI || "").trim();
+}
+
+function getPythonCommand() {
+  return (process.env.MNEUMA_PYTHON || "python3").trim() || "python3";
+}
 
 const TOOL_SPECS = [
   { name: "memory_presence_create", description: "Create one named presence" },
@@ -106,20 +123,125 @@ function sanitizeToolArgs(toolName: string, args: Record<string, unknown>) {
   return args;
 }
 
+function isExecutablePath(candidate: string) {
+  return candidate.includes(path.sep) || candidate.startsWith(".");
+}
+
+function existingRepoRoot(candidate: string | undefined) {
+  const value = (candidate || "").trim();
+  if (!value) return "";
+  const root = path.resolve(value);
+  const srcDir = path.join(root, "src");
+  const pyproject = path.join(root, "pyproject.toml");
+  if (fs.existsSync(srcDir) && fs.existsSync(pyproject)) return root;
+  return "";
+}
+
+function findRepoFallbackRoot() {
+  const explicit = existingRepoRoot(process.env.MNEUMA_REPO_ROOT);
+  if (explicit) return explicit;
+
+  const candidates = [
+    path.resolve(APP_ROOT, "..", "mneuma-oss"),
+    path.resolve(APP_ROOT, "..", "mneuma"),
+  ];
+  for (const candidate of candidates) {
+    const resolved = existingRepoRoot(candidate);
+    if (resolved) return resolved;
+  }
+  return "";
+}
+
+export function resolveMneumaRunners(): Runner[] {
+  const runners: Runner[] = [];
+  const explicitCli = getExplicitCli();
+  if (explicitCli) {
+    runners.push({
+      command: explicitCli,
+      argsPrefix: [],
+      label: `explicit CLI (${explicitCli})`,
+    });
+  } else {
+    runners.push({
+      command: "mneuma",
+      argsPrefix: [],
+      label: "installed mneuma CLI",
+    });
+  }
+
+  const repoRoot = findRepoFallbackRoot();
+  if (repoRoot) {
+    const pythonPathParts = [path.join(repoRoot, "src"), process.env.PYTHONPATH]
+      .filter(Boolean)
+      .join(path.delimiter);
+    runners.push({
+      command: getPythonCommand(),
+      argsPrefix: ["-m", "mneuma"],
+      label: `repo-local python fallback (${repoRoot})`,
+      env: {
+        ...process.env,
+        PYTHONPATH: pythonPathParts,
+      },
+    });
+  }
+  return runners;
+}
+
+function buildCliArgs(command: string, args: Record<string, unknown>) {
+  const cliArgs = ["--root", getRoot()];
+  if (INTERACTION_OPS.has(command)) cliArgs.push("--interaction-layer-enabled");
+  cliArgs.push(command, "--json", JSON.stringify(args));
+  return cliArgs;
+}
+
+function formatRunnerError(runner: Runner, error: unknown) {
+  const message = error instanceof Error ? error.message : String(error);
+  return `${runner.label}: ${message}`;
+}
+
+function shouldTryNextRunner(runner: Runner, error: unknown) {
+  const explicitCli = getExplicitCli();
+  if (explicitCli && runner.command === explicitCli) return false;
+  const message = error instanceof Error ? error.message : String(error);
+  if (isExecutablePath(runner.command)) {
+    return message.includes("ENOENT") || message.includes("spawn");
+  }
+  return message.includes("ENOENT") || message.includes("spawn") || message.includes("not found");
+}
+
 export function runMemoryTool(toolName: string, args: Record<string, unknown> = {}) {
   const command = TOOL_TO_COMMAND[toolName];
   if (!command) throw new Error(`Unknown tool: ${toolName}`);
 
   const safeArgs = sanitizeToolArgs(toolName, args);
+  const cliArgs = buildCliArgs(command, safeArgs);
+  const errors: string[] = [];
+  const explicitCli = getExplicitCli();
 
-  const cliArgs = ["--root", ROOT];
-  if (INTERACTION_OPS.has(command)) cliArgs.push("--interaction-layer-enabled");
-  cliArgs.push(command, "--json", JSON.stringify(safeArgs));
+  for (const runner of resolveMneumaRunners()) {
+    try {
+      const raw = execFileSync(runner.command, [...runner.argsPrefix, ...cliArgs], {
+        encoding: "utf-8",
+        stdio: ["ignore", "pipe", "pipe"],
+        env: runner.env ?? process.env,
+        cwd: runner.env?.PYTHONPATH ? findRepoFallbackRoot() || undefined : undefined,
+      });
+      return JSON.parse(raw);
+    } catch (error) {
+      errors.push(formatRunnerError(runner, error));
+      if (!shouldTryNextRunner(runner, error)) break;
+    }
+  }
 
-  const raw = execFileSync(CLI, cliArgs, {
-    encoding: "utf-8",
-    stdio: ["ignore", "pipe", "pipe"],
-  });
-
-  return JSON.parse(raw);
+  throw new Error(
+    [
+      `Unable to run Mneuma tool '${toolName}'.`,
+      `Checked workspace root: ${getRoot()}`,
+      explicitCli
+        ? `Configured MNEUMA_CLI=${explicitCli}`
+        : "Tried installed `mneuma` CLI and repo-local python fallback if available.",
+      "Set MNEUMA_CLI to an installed binary, or set MNEUMA_REPO_ROOT to a local mneuma checkout.",
+      ...errors.map((item) => `- ${item}`),
+    ].join("\n")
+  );
 }

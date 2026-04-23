@@ -19,6 +19,13 @@
 
 # local mneuma root
 /.mneuma/
+/.memory/
+/memory.md
+/bank/
+/culture/
+/mind/
+/relationship/
+/self/
 
 # production
 /build

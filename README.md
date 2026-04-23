@@ -29,7 +29,10 @@ It is not yet intended to be a full general-purpose multi-provider chat platform
 
 - Node 20.9+
 - npm 10+
-- a working local `mneuma` CLI and Mneuma workspace
+- either:
+  - a working local `mneuma` CLI, or
+  - a local `mneuma-oss` / `mneuma` checkout for repo-local fallback
+- a Mneuma workspace root
 - either:
   - hosted OpenAI credentials, or
   - an OpenAI-compatible endpoint for local or self-hosted models
@@ -49,7 +52,11 @@ OPENAI_MODEL=gpt-4o-mini
 # MNEUMA_CHAT_API_KEY=
 
 MNEUMA_ROOT=/absolute/path/to/mneuma-workspace
-MNEUMA_CLI=mneuma
+# Optional explicit CLI
+# MNEUMA_CLI=mneuma
+
+# Optional repo-local fallback when the CLI is not installed
+# MNEUMA_REPO_ROOT=/absolute/path/to/mneuma-oss
 NEXT_PUBLIC_RUN_ID=local
 ```
 
@@ -73,14 +80,16 @@ npm run build
 
 Per new chat session:
 1. `/api/bootstrap` creates a new Mneuma presence
-2. the configured runtime chooses a name/persona seed and greeting
-3. the browser session stores the resulting `presenceId`
+2. it also creates the initial Mneuma thread for that presence
+3. the configured runtime chooses a name/persona seed and greeting
+4. the browser session stores the resulting `presenceId` and `threadId`
 
 Per user message:
 1. `/api/chat` reads the current `presenceId` and `threadId`
 2. it calls Mneuma for attunement and recall
-3. it sends the conversation to the configured LLM runtime with memory tools enabled
+3. it gives the LLM memory tools with session-aware defaults so writes land on the correct presence/thread
 4. reply text is lightly post-processed for style/safety guardrails
+5. the UI surfaces continuity, mood, and top recall provenance without exposing raw internals
 
 ## Runtime support
 
