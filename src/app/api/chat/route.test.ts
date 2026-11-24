@@ -146,7 +146,59 @@ describe("chat route", () => {
         session_id: "sess_demo",
         thread_id: "thr_demo",
         raw: "Please remember that I always order cortados.",
-        kind_hint: "preference",
+        kind_hint: "opinion",
+        retention_level: 3,
+        explicit_remember: true,
+      })
+    );
+  });
+
+  it("maps identity shares to the Mneuma world kind before retaining", async () => {
+    process.env.NODE_ENV = "test";
+
+    runMemoryToolMock.mockImplementation((toolName: string) => {
+      if (toolName === "memory_attune") return { interaction_layer_enabled: true };
+      if (toolName === "memory_recall") return { items: [] };
+      if (toolName === "memory_retain") return { ok: true };
+      return {};
+    });
+    resolveLlmRuntimeMock.mockReturnValue({
+      apiKey: "sk-test",
+      baseURL: undefined,
+      model: "gpt-4o-mini",
+      providerLabel: "openai",
+    });
+    makeOpenAIClientMock.mockReturnValue({
+      chat: {
+        completions: {
+          create: vi.fn().mockResolvedValue({
+            choices: [{ message: { content: "Hey Brandon.", tool_calls: [] } }],
+          }),
+        },
+      },
+    });
+
+    const { POST } = await import("./route");
+    const req = new Request("http://localhost/api/chat", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        sessionId: "sess_demo",
+        presenceId: "prs_demo",
+        threadId: "thr_demo",
+        messages: [{ role: "user", content: "Hey, I'm Brandon" }],
+      }),
+    });
+
+    const res = await POST(req);
+    const data = (await res.json()) as Record<string, unknown>;
+
+    expect(data.message).toBe("Hey Brandon.");
+    expect(runMemoryToolMock).toHaveBeenCalledWith(
+      "memory_retain",
+      expect.objectContaining({
+        raw: "Hey, I'm Brandon",
+        kind_hint: "world",
         retention_level: 3,
         explicit_remember: true,
       })

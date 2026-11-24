@@ -43,6 +43,22 @@ function chooseFallbackName(recentNames: Set<string>) {
   return pool[Math.floor(Math.random() * pool.length)] || "Aevy";
 }
 
+function supportsChatTemperature(model: string) {
+  return !model.toLowerCase().startsWith("gpt-5");
+}
+
+function greetingForName(name: string) {
+  return `Hi, I'm ${name}—what's your name?`;
+}
+
+function greetingMatchesName(greeting: string, name: string) {
+  const normalizedName = name.trim().toLowerCase();
+  if (!normalizedName) return false;
+  const namedIntro = greeting.match(/\b(?:i['’]?m|i am)\s+([A-Z][A-Za-z'-]*)/i);
+  if (!namedIntro) return greeting.toLowerCase().includes(normalizedName);
+  return namedIntro[1]?.toLowerCase() === normalizedName;
+}
+
 export async function POST() {
   const recentNames = getRecentNames();
   let name: string = chooseFallbackName(recentNames);
@@ -66,7 +82,7 @@ Constraints:
 
     const nameRes = await openai.chat.completions.create({
       model: runtimeConfig.model,
-      temperature: 1.1,
+      ...(supportsChatTemperature(runtimeConfig.model) ? { temperature: 1.1 } : {}),
       messages: [
         { role: "system", content: nameSys },
         {
@@ -116,7 +132,7 @@ Constraints:
   });
 
   if (!runtimeConfig || !openai) {
-    return NextResponse.json({ presenceId, threadId, name, greeting: `Hey — I'm ${name}.`, attune });
+    return NextResponse.json({ presenceId, threadId, name, greeting: greetingForName(name), attune });
   }
   const model = runtimeConfig.model;
 
@@ -172,28 +188,7 @@ Schema:
     explicit_remember: true,
   });
 
-  const temperament = (personaJson?.temperament as Record<string, string> | undefined) ?? {};
-  const tempDesc = Object.entries(temperament)
-    .map(([k, v]) => `${k}: ${v}`)
-    .join(", ");
-
-  const helloSys = `You are ${name}. You just met someone new.
-
-Rules:
-- Say hi, say your name, ask theirs. That's it.
-- One or two sentences max. No lists, no offers, no disclaimers.
-- Tone: ${tempDesc || "warm, direct, dry humor"}. Like texting someone you just met.
-- No "as an AI", no meta, no formatting, no mentions of tools or systems.`;
-
-  const helloRes = await openai.chat.completions.create({
-    model,
-    messages: [
-      { role: "system", content: helloSys },
-      { role: "user", content: "Say hello." },
-    ],
-  });
-
-  const greeting = helloRes.choices[0]?.message?.content?.trim() || `Hey — I'm ${name}.`;
+  const greeting = greetingForName(name);
 
   return NextResponse.json({
     presenceId,

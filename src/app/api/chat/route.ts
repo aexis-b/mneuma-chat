@@ -21,9 +21,34 @@ type ToolContext = {
 };
 
 type DurableMemoryHint = {
-  kindHint: "preference" | "habit" | "constraint" | "identity";
+  kindHint: "world" | "experience" | "opinion" | "observation" | "impression";
   retentionLevel: number;
 };
+
+function normalizeRetainKindHint(value: unknown) {
+  const raw = Array.isArray(value) ? value[0] : value;
+  const kind = String(raw || "").trim().toLowerCase();
+  switch (kind) {
+    case "world":
+    case "experience":
+    case "opinion":
+    case "observation":
+    case "impression":
+      return kind;
+    case "identity":
+    case "profile":
+    case "fact":
+      return "world";
+    case "preference":
+    case "habit":
+    case "constraint":
+    case "taste":
+    case "aversion":
+      return "opinion";
+    default:
+      return "opinion";
+  }
+}
 
 function shouldRecordFirstContactExperience(
   lastUser: string,
@@ -186,16 +211,16 @@ function inferDurableMemoryHint(message: string): DurableMemoryHint | null {
   if (!explicitRemember && lowered.includes("?")) return null;
 
   if (constraintSignals.some((pattern) => pattern.test(lowered))) {
-    return { kindHint: "constraint", retentionLevel: 3 };
+    return { kindHint: "opinion", retentionLevel: 3 };
   }
   if (habitSignals.some((pattern) => pattern.test(lowered))) {
-    return { kindHint: "habit", retentionLevel: 3 };
+    return { kindHint: "opinion", retentionLevel: 3 };
   }
   if (preferenceSignals.some((pattern) => pattern.test(lowered))) {
-    return { kindHint: "preference", retentionLevel: 3 };
+    return { kindHint: "opinion", retentionLevel: 3 };
   }
   if (explicitRemember || identitySignals.some((pattern) => pattern.test(lowered))) {
-    return { kindHint: "identity", retentionLevel: 3 };
+    return { kindHint: "world", retentionLevel: 3 };
   }
   return null;
 }
@@ -288,7 +313,7 @@ function hydrateToolArgs(toolName: string, args: Record<string, unknown>, contex
 
   if (toolName === "memory_retain") {
     if (typeof nextArgs.raw !== "string" || !nextArgs.raw.trim()) nextArgs.raw = context.lastUser;
-    if (typeof nextArgs.kind_hint !== "string" || !nextArgs.kind_hint.trim()) nextArgs.kind_hint = "preference";
+    nextArgs.kind_hint = normalizeRetainKindHint(nextArgs.kind_hint);
     if (typeof nextArgs.retention_level !== "number") nextArgs.retention_level = 3;
     if (typeof nextArgs.explicit_remember !== "boolean") nextArgs.explicit_remember = true;
   }
@@ -470,8 +495,15 @@ export async function POST(req: Request) {
     const body = await req.json();
     const messagesIn = (body?.messages ?? []) as Array<{ role: string; content: string }>;
     const sessionId = String(body?.sessionId || "").trim();
-    const presenceId = String(body?.presenceId || "").trim() || "primary";
+    const presenceId = String(body?.presenceId || "").trim();
     const threadId = String(body?.threadId || "").trim();
+
+    if (!presenceId) {
+      return NextResponse.json(
+        { error: "This chat is still creating its Mneuma presence. Try again once the presence is ready." },
+        { status: 400 }
+      );
+    }
 
     const runtimeConfig = resolveLlmRuntime();
 

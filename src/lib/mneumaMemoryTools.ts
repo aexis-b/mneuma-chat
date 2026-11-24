@@ -118,8 +118,25 @@ function coerceRetainRaw(args: Record<string, unknown>) {
   return { ...args, raw: nextRaw };
 }
 
+function normalizeRetainKindHint(args: Record<string, unknown>) {
+  const rawKind = Array.isArray(args.kind_hint) ? args.kind_hint[0] : args.kind_hint;
+  const kind = String(rawKind || "").trim().toLowerCase();
+  const normalized =
+    kind === "world" ||
+    kind === "experience" ||
+    kind === "opinion" ||
+    kind === "observation" ||
+    kind === "impression"
+      ? kind
+      : kind === "identity" || kind === "profile" || kind === "fact"
+        ? "world"
+        : "opinion";
+
+  return { ...args, kind_hint: normalized };
+}
+
 function sanitizeToolArgs(toolName: string, args: Record<string, unknown>) {
-  if (toolName === "memory_retain") return coerceRetainRaw(args);
+  if (toolName === "memory_retain") return normalizeRetainKindHint(coerceRetainRaw(args));
   return args;
 }
 
